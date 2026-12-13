@@ -1,11 +1,29 @@
 #!/usr/bin/env python3
-"""Atten MS-900 over the station's USB port (FT232R, /dev/atten). Protocol: https://github.com/nitrotol/atten-ms-900-protocol
+"""Atten MS-900 over the station's USB port (FT232R, /dev/atten).
+Protocol: https://github.com/nitrotol/atten-ms-900-protocol
 
-  atten status           — set and actual temperatures (C10), read-only
-  atten watch [SEC]      — status every second (or every SEC seconds), Ctrl-C to quit
-  atten raw COMMAND      — send an arbitrary command (e.g. C11) and print the raw reply.
-                           Warning: C2x, C5x etc. turn heating on and change settings.
+Reading:
+  atten status [--json]       state of all channels
+  atten watch [SEC]           one line every SEC seconds (default 1), Ctrl-C to quit
+
+Control (CH is 1, 2, 3 or all; channel 3 is the hot-air gun):
+  atten on CH [--yes]         turn a channel on: starts heating, asks for confirmation
+  atten off CH                turn a channel off
+  atten temp CH VALUE         set temperature, in the station's current unit
+                              (150-500 °C, 302-932 °F)
+  atten air VALUE             hot-air flow, 25-99
+  atten pen on|off            desoldering pen (vacuum pump)
+  atten sleep CH MINUTES      sleep timer of channel 1 or 2, 0-120, 0 = never
+  atten lock CH on|off        lock the front-panel keys of a channel
+  atten beep on|off           key beep
+  atten units c|f             temperature unit
+
+  atten raw COMMAND [--yes]   send a raw command (e.g. C11) and print the reply payload;
+                              C2x (heating) and C00 (factory reset) need --yes
+
+Environment: ATTEN_DEV overrides the port (default /dev/atten).
 """
+import json
 import os
 import select
 import struct
@@ -14,9 +32,24 @@ import termios
 import time
 
 DEV = os.environ.get("ATTEN_DEV", "/dev/atten")
-ACK = 0x06
 SOF = 0xF2
+NAK = 0x15
 
+TOOLS = {0: "GT-Y050", 1: "GT-Y130", 2: "GT-Y150", 3: "GT-N100", 4: "GT-X150",
+         5: "GT-D100", 6: "AP-552B", 8: None, 15: None}  # 8 and 15: no tool
+STATES = {0: "normal", 1: "sleep", 2: "H-E", 3: "S-E", 4: "starting"}
+ERRORS = {"00": "unknown command", "01": "bad parameter", "02": "wrong parameter length",
+          "03": "command cannot be executed", "04": "value out of range"}
+TEMP_RANGE = {"C": (150, 500), "F": (302, 932)}
+AIR_RANGE = (25, 99)
+SLEEP_RANGE = (0, 120)
+
+
+class StationError(RuntimeError):
+    pass
+
+
+# --- transport -------------------------------------------------------------------------
 
 def crc16(data: bytes) -> int:  # CRC-16/MODBUS
     c = 0xFFFF
@@ -37,7 +70,8 @@ def open_port():
     try:
         fd = os.open(DEV, os.O_RDWR | os.O_NOCTTY)
     except OSError as e:
-        sys.exit(f"{DEV}: {e.strerror} (is the station connected? is the udev rule installed? has a VM grabbed the port?)")
+        sys.exit(f"{DEV}: {e.strerror} (is the station connected? is the udev rule installed? "
+                 "has a VM grabbed the port?)")
     a = termios.tcgetattr(fd)
     a[0] = a[1] = a[3] = 0
     a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
@@ -47,8 +81,24 @@ def open_port():
     return fd
 
 
+def parse_frame(buf: bytes):
+    """Return the payload (from AA up to the CRC) of the first complete frame in buf, or None."""
+    i = buf.find(bytes([SOF]))
+    if i < 0 or len(buf) < i + 3:
+        return None
+    n = struct.unpack(">H", buf[i + 1:i + 3])[0]
+    if len(buf) < i + 5 + n:
+        return None
+    f = buf[i:i + 3 + n]
+    (crc,) = struct.unpack("<H", buf[i + 3 + n:i + 5 + n])
+    if crc != crc16(f):
+        raise StationError(f"CRC mismatch: {buf.hex(' ')}")
+    return f[3:]
+
+
 def xfer(fd, cmd: str, timeout=1.0) -> bytes:
-    """Return the reply payload (from AA up to the CRC) or raise RuntimeError."""
+    """Send cmd and return the raw reply payload (AA ...). A bare NAK raises StationError."""
+    termios.tcflush(fd, termios.TCIFLUSH)
     os.write(fd, frame(cmd))
     buf = b""
     end = time.time() + timeout
@@ -56,55 +106,250 @@ def xfer(fd, cmd: str, timeout=1.0) -> bytes:
         r, _, _ = select.select([fd], [], [], 0.05)
         if r:
             buf += os.read(fd, 4096)
-            i = buf.find(bytes([SOF]))
-            if i >= 0 and len(buf) >= i + 3:
-                n = struct.unpack(">H", buf[i + 1:i + 3])[0]
-                if len(buf) >= i + 5 + n:
-                    f = buf[i:i + 3 + n]
-                    (crc,) = struct.unpack("<H", buf[i + 3 + n:i + 5 + n])
-                    if crc != crc16(f):
-                        raise RuntimeError(f"CRC mismatch: {buf.hex(' ')}")
-                    return f[3:]
-    raise RuntimeError(f"no reply to {cmd} (received: {buf.hex(' ') or 'nothing'})")
+            p = parse_frame(buf)
+            if p is not None:
+                return p
+            if buf.lstrip(b"\x06") == bytes([NAK]):
+                end = min(end, time.time() + 0.2)  # a frame would follow at once
+    if buf.lstrip(b"\x06") == bytes([NAK]):
+        raise StationError(f"{cmd}: rejected (NAK)")
+    raise StationError(f"no reply to {cmd} (received: {buf.hex(' ') or 'nothing'}; "
+                       "is the station switched on?)")
 
 
-def status(fd):
-    p = xfer(fd, "C10")
-    if p[:4] != b"\xaaP10" or len(p) != 23:
-        raise RuntimeError(f"unexpected reply: {p.hex(' ')}")
-    d = p[4:]
-    words = struct.unpack(">6H", d[7:19])
-    # the words go from channel 3 to channel 1 (checked against the display for set temperatures)
-    set_t = {3: words[0], 2: words[1], 1: words[2]}
-    act_t = {3: words[3], 2: words[4], 1: words[5]}
-    return {"flags": d[:6], "air": d[6], "set": set_t, "act": act_t}
+def command(fd, cmd: str) -> bytes:
+    """Send cmd and return the data of a positive reply; an N reply raises StationError."""
+    p = xfer(fd, cmd)
+    code = cmd[1:3].encode()
+    if len(p) < 4 or p[0] != 0xAA or p[2:4] != code:
+        raise StationError(f"{cmd}: unexpected reply {p.hex(' ')}")
+    if p[1:2] == b"N":
+        err = p[4:6].decode("ascii", "replace")
+        raise StationError(f"{cmd}: refused by the station: {ERRORS.get(err, 'error ' + err)}")
+    if p[1:2] != b"P":
+        raise StationError(f"{cmd}: unexpected reply {p.hex(' ')}")
+    return p[4:]
 
 
-def fmt(s):
-    ch = "  ".join(f"ch{c}: {s['act'][c]:>3}/{s['set'][c]:<3}°C" for c in (1, 2, 3))
-    return f"{ch}  air {s['air']}  [flags {s['flags'].hex(' ')}]"
+# --- state -----------------------------------------------------------------------------
+
+def decode_flags(b0: int, b1: int) -> dict:
+    return {
+        "unit": "F" if b0 & 0x01 else "C",
+        "beep": not b0 & 0x80,
+        "on": {c: bool(b0 & (1 << c)) for c in (1, 2, 3)},
+        "locked": {c: bool(b0 & (1 << (c + 3))) for c in (1, 2, 3)},
+        "tool": {1: b1 & 0x0F, 2: b1 >> 4},
+    }
+
+
+def read_status(fd) -> dict:
+    d = command(fd, "C10")
+    if len(d) != 19:
+        raise StationError(f"C10: unexpected reply length {len(d)}: {d.hex(' ')}")
+    f = decode_flags(d[0], d[1])
+    w = struct.unpack(">6H", d[7:19])  # set 3, 2, 1, then actual 3, 2, 1
+    st = {1: d[5], 2: d[4], 3: d[3]}
+    channels = {}
+    for c in (1, 2, 3):
+        tool = "hot air" if c == 3 else TOOLS.get(f["tool"][c], f"unknown ({f['tool'][c]:X})")
+        channels[c] = {
+            "tool": tool,
+            "on": f["on"][c],
+            "locked": f["locked"][c],
+            "state": STATES.get(st[c], f"unknown ({st[c]})"),
+            "set": w[2 - (c - 1)],
+            "actual": w[5 - (c - 1)],
+        }
+    starting = d[1] == 0 and w[3] == w[4] == w[5]  # placeholders sent right after power-on
+    if starting:
+        for c in (1, 2):
+            channels[c]["tool"] = "?"
+    return {"unit": f["unit"], "beep": f["beep"], "air": d[6], "pen": bool(d[2] & 1),
+            "starting": starting, "channels": channels}
+
+
+def fmt_status(s: dict) -> str:
+    u = "°" + s["unit"]
+    lines = [f"{u}, beep {'on' if s['beep'] else 'off'}"
+             + ("   (station is starting up, values are not settled yet)" if s["starting"] else "")]
+    for c, ch in s["channels"].items():
+        notes = []
+        if ch["state"] != "normal":
+            notes.append(ch["state"])
+        if ch["locked"]:
+            notes.append("locked")
+        tool = ch["tool"] or "no tool"
+        actual = f"{ch['actual']:>3}{u}" if ch["tool"] else "   -"
+        line = (f"ch{c}  {tool:<9} {'ON ' if ch['on'] else 'off'}  "
+                f"set {ch['set']:>3}{u}  actual {actual}")
+        if c == 3:
+            line += f"  air {s['air']}"
+        if notes:
+            line += "  [" + ", ".join(notes) + "]"
+        lines.append(line)
+    lines.append(f"pen  {'ON' if s['pen'] else 'off'}")
+    return "\n".join(lines)
+
+
+def fmt_line(s: dict) -> str:
+    parts = []
+    for c, ch in s["channels"].items():
+        mark = "*" if ch["on"] else " "
+        extra = "" if ch["state"] == "normal" else f" {ch['state']}"
+        actual = f"{ch['actual']:>3}" if ch["tool"] else "  -"
+        parts.append(f"ch{c}{mark}{actual}/{ch['set']:<3}{extra}")
+    tail = f"air {s['air']}" + ("  pen ON" if s["pen"] else "") + ("  (starting)" if s["starting"] else "")
+    return f"°{s['unit']}  " + "  ".join(parts) + "  " + tail
+
+
+# --- command-line ----------------------------------------------------------------------
+
+class Usage(Exception):
+    pass
+
+
+def channels_arg(a: str, allow_all=True):
+    if a in ("1", "2", "3"):
+        return a
+    if a == "all" and allow_all:
+        return "0"
+    raise Usage(f"channel must be 1, 2, 3{' or all' if allow_all else ''}, not {a!r}")
+
+
+def number(a: str, lo: int, hi: int, what: str) -> str:
+    if not a.isdigit() or not lo <= int(a) <= hi:
+        raise Usage(f"{what} must be a whole number from {lo} to {hi}, not {a!r}")
+    return f"{int(a):03d}"
+
+
+def onoff(a: str) -> bool:
+    if a not in ("on", "off"):
+        raise Usage(f"expected on or off, not {a!r}")
+    return a == "on"
+
+
+def confirm(question: str, yes: bool):
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        sys.exit(f"atten: {question} Not confirmed: pass --yes to run without a terminal.")
+    if input(f"{question} [y/N] ").strip().lower() not in ("y", "yes"):
+        sys.exit("atten: cancelled")
+
+
+ARITY = {"status": (0, 0), "watch": (0, 1), "on": (1, 1), "off": (1, 1), "temp": (2, 2),
+         "air": (1, 1), "pen": (1, 1), "sleep": (2, 2), "lock": (2, 2), "beep": (1, 1),
+         "units": (1, 1), "raw": (1, 1)}
+
+
+def parse(args, yes):
+    """Check the arguments before the station is touched; return (command, parameters)."""
+    cmd, rest = args[0], args[1:]
+    if cmd not in ARITY:
+        raise Usage(f"unknown command {cmd!r}")
+    lo, hi = ARITY[cmd]
+    if not lo <= len(rest) <= hi:
+        raise Usage(f"wrong number of arguments for {cmd}")
+    if cmd == "watch":
+        try:
+            dt = float(rest[0]) if rest else 1.0
+        except ValueError:
+            dt = 0
+        if not dt > 0:
+            raise Usage(f"interval must be a positive number of seconds, not {rest[0]!r}")
+        return cmd, dt
+    if cmd in ("on", "off"):
+        return cmd, channels_arg(rest[0])
+    if cmd == "temp":
+        n = channels_arg(rest[0], allow_all=False)
+        v = rest[1]
+        if not v.isdigit() or not TEMP_RANGE["C"][0] <= int(v) <= TEMP_RANGE["F"][1]:
+            raise Usage(f"temperature must be 150-500 (°C) or 302-932 (°F), not {v!r}")
+        return cmd, (n, rest[1])
+    if cmd == "air":
+        return cmd, "C54" + number(rest[0], *AIR_RANGE, "air flow")
+    if cmd == "pen":
+        return cmd, "C24" if onoff(rest[0]) else "C34"
+    if cmd == "sleep":
+        if rest[0] not in ("1", "2"):
+            raise Usage("the sleep timer exists for channels 1 and 2 only "
+                        "(the hot-air gun sleeps in its stand)")
+        return cmd, (rest[0], number(rest[1], *SLEEP_RANGE, "sleep time in minutes"))
+    if cmd == "lock":
+        return cmd, "C8" + channels_arg(rest[0]) + ("1" if onoff(rest[1]) else "0")
+    if cmd == "beep":
+        return cmd, "C42" + ("0" if onoff(rest[0]) else "1")
+    if cmd == "units":
+        if rest[0].lower() not in ("c", "f"):
+            raise Usage(f"unit must be c or f, not {rest[0]!r}")
+        return cmd, "C41" + ("1" if rest[0].lower() == "f" else "0")
+    if cmd == "raw":
+        c = rest[0]
+        if not c.isascii() or not c.isprintable():
+            raise Usage("a raw command must be printable ASCII")
+        if (c.startswith("C2") and c != "C24" or c == "C00") and not yes:
+            raise Usage(f"{c} turns heating on or resets the station; pass --yes to send it")
+        return cmd, c
+    return cmd, None
+
+
+def run(fd, cmd, arg, yes, as_json):
+    if cmd == "status":
+        s = read_status(fd)
+        print(json.dumps(s, ensure_ascii=False, indent=2) if as_json else fmt_status(s))
+    elif cmd == "watch":
+        while True:
+            print(time.strftime("%H:%M:%S ") + fmt_line(read_status(fd)), flush=True)
+            time.sleep(arg)
+    elif cmd == "on":
+        s = read_status(fd)
+        chs = (1, 2, 3) if arg == "0" else (int(arg),)
+        what = ", ".join(f"channel {c} ({s['channels'][c]['tool'] or 'no tool'}, "
+                         f"{s['channels'][c]['set']} °{s['unit']})" for c in chs)
+        confirm(f"Turn on {what}? This starts heating.", yes)
+        d = command(fd, "C2" + arg)
+        off = [c for c in chs if not d[0] & (1 << c)]
+        if off:
+            print(f"atten: warning: channel {', '.join(map(str, off))} did not turn on "
+                  "(no tool connected?)", file=sys.stderr)
+        print(fmt_status(read_status(fd)))
+    elif cmd == "off":
+        command(fd, "C3" + arg)
+        print(fmt_status(read_status(fd)))
+    elif cmd == "temp":
+        n, value = arg
+        unit = read_status(fd)["unit"]
+        command(fd, "C5" + n + number(value, *TEMP_RANGE[unit], f"temperature in °{unit}"))
+        print(fmt_status(read_status(fd)))
+    elif cmd == "sleep":
+        n, minutes = arg
+        command(fd, "C7" + n + minutes)
+        m = int(minutes)
+        print(f"channel {n} sleep timer: {m} min" + (" (never)" if m == 0 else ""))
+    elif cmd == "raw":
+        print(xfer(fd, arg).hex(" "))
+    else:  # air, pen, lock, beep, units: arg is the complete command
+        command(fd, arg)
+        print(fmt_status(read_status(fd)))
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+    flags = {"--yes", "-y", "--json"}
+    args = [a for a in argv[1:] if a not in flags]
+    yes = "--yes" in argv or "-y" in argv
+    if not args or args[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
         return 0
-    fd = open_port()
     try:
-        if argv[1] == "status":
-            print("actual/set; " + fmt(status(fd)))
-        elif argv[1] == "watch":
-            dt = float(argv[2]) if len(argv) > 2 else 1.0
-            while True:
-                print(time.strftime("%H:%M:%S ") + fmt(status(fd)), flush=True)
-                time.sleep(dt)
-        elif argv[1] == "raw" and len(argv) == 3:
-            print(xfer(fd, argv[2]).hex(" "))
-        else:
-            print(__doc__.strip(), file=sys.stderr)
-            return 2
-    except RuntimeError as e:
-        sys.exit(f"atten: {e}")
+        cmd, arg = parse(args, yes)
+        run(open_port(), cmd, arg, yes, "--json" in argv)
+    except Usage as e:
+        print(f"atten: {e} (see atten --help)", file=sys.stderr)
+        return 2
+    except StationError as e:
+        print(f"atten: {e}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         pass
     return 0
