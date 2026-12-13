@@ -1,53 +1,53 @@
 # atten-ms-900-helper
 
-Робота з паяльною станцією **Atten MS-900** з Linux через її USB-роз'єм на задній
-панелі (усередині — FT232R). Оригінальна програма виробника є лише під Windows.
+Control the **Atten MS-900** soldering station from Linux through the USB socket on its
+back panel (an FT232R inside). The vendor's own software runs on Windows only.
 
-Протокол, з яким працює утиліта: [atten-ms-900-protocol](https://github.com/nitrotol/atten-ms-900-protocol).
+The protocol the utility speaks: [atten-ms-900-protocol](https://github.com/nitrotol/atten-ms-900-protocol).
 
-## Встановлення
+## Installation
 
-Потрібен лише Python 3 зі стандартною бібліотекою.
+Only Python 3 with its standard library is needed.
 
-1. Дізнатися серійник FT232R станції і підставити його в `udev/70-atten-ms900.rules`:
+1. Find the serial number of the station's FT232R and put it in `udev/70-atten-ms900.rules`:
    ```bash
    udevadm info -q property -n /dev/ttyUSB0 | grep ID_SERIAL_SHORT
    ```
-2. Встановити правило й утиліту:
+2. Install the rule and the utility:
    ```bash
    sudo install -m644 udev/70-atten-ms900.rules /etc/udev/rules.d/
    sudo install -m755 atten /usr/local/bin/
    sudo udevadm control --reload && sudo udevadm trigger
    ```
-3. Користувач має бути в групі `uucp` (Arch) або `dialout` (Debian/Ubuntu) —
-   відповідно поправити `GROUP=` у правилі.
+3. Your user must be in the `uucp` group (Arch) or `dialout` (Debian/Ubuntu); set
+   `GROUP=` in the rule to match.
 
-Без правила можна вказати порт напряму: `ATTEN_DEV=/dev/ttyUSB0 atten status`.
+Without the rule you can name the port directly: `ATTEN_DEV=/dev/ttyUSB0 atten status`.
 
-## Використання
+## Usage
 
 ```
-atten status           задані й фактичні температури каналів (лише читання)
-atten watch [сек]      те саме періодично, Ctrl-C — вихід
-atten raw КОМАНДА      довільна команда (напр. C11) і сира відповідь
+atten status           set and actual temperatures of the channels (read-only)
+atten watch [SEC]      the same, repeatedly; Ctrl-C to quit
+atten raw COMMAND      send an arbitrary command (e.g. C11) and print the raw reply
 ```
 
-Приклад:
+Example:
 
 ```
 $ atten status
-фактична/задана; к1: 144/320°C  к2:  63/320°C  к3:  24/220°C  повітря 50  [прапорці 00 41 00 00 00 00]
+actual/set; ch1: 144/320°C  ch2:  63/320°C  ch3:  24/220°C  air 50  [flags 00 41 00 00 00 00]
 ```
 
-> ⚠️ `atten raw` надсилає команду як є. `C2x` вмикає канали (нагрів), `C5x` змінює
-> задану температуру, `C00` скидає станцію до заводських налаштувань.
+> ⚠️ `atten raw` sends the command as is. `C2x` turns channels on (heating), `C5x` changes
+> the set temperature, `C00` resets the station to factory settings.
 
-## Стан
+## Status
 
-- Перевірено на одній станції, прошивка невідома.
-- Канал 3 — фен. Порядок у відповіді `C10` — від каналу 3 до 1.
-- Байти прапорців у відповіді ще не розібрані — їх показано як є.
+- Tested on one station, firmware version unknown.
+- Channel 3 is the hot-air gun. The `C10` reply lists channels from 3 down to 1.
+- The flag bytes in the reply are not decoded yet; they are shown as is.
 
-## Ліцензія
+## License
 
 [MIT](LICENSE).
