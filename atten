@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Atten MS-900 через USB-порт станції (FT232R, /dev/atten). Протокол: https://github.com/nitrotol/atten-ms-900-protocol
+
+  atten status           — задані/фактичні температури (C10), лише читання
+  atten watch [сек]      — status щосекунди (або з заданим інтервалом), Ctrl-C — вихід
+  atten raw КОМАНДА      — надіслати довільну команду (напр. C11) і показати сиру відповідь.
+                           Увага: C2x/C5x тощо вмикають нагрів і змінюють налаштування.
+"""
+import os
+import select
+import struct
+import sys
+import termios
+import time
+
+DEV = os.environ.get("ATTEN_DEV", "/dev/atten")
+ACK = 0x06
+SOF = 0xF2
+
+
+def crc16(data: bytes) -> int:  # CRC-16/MODBUS
+    c = 0xFFFF
+    for x in data:
+        c ^= x
+        for _ in range(8):
+            c = (c >> 1) ^ 0xA001 if c & 1 else c >> 1
+    return c
+
+
+def frame(cmd: str) -> bytes:
+    body = b"\xaa" + cmd.encode("ascii")
+    f = bytes([SOF]) + struct.pack(">H", len(body)) + body
+    return f + struct.pack("<H", crc16(f))
+
+
+def open_port():
+    try:
+        fd = os.open(DEV, os.O_RDWR | os.O_NOCTTY)
+    except OSError as e:
+        sys.exit(f"{DEV}: {e.strerror} (станція підключена? udev-правило встановлене? віртуалка не забрала порт?)")
+    a = termios.tcgetattr(fd)
+    a[0] = a[1] = a[3] = 0
+    a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    a[4] = a[5] = termios.B115200
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    return fd
+
+
+def xfer(fd, cmd: str, timeout=1.0) -> bytes:
+    """Повертає корисне навантаження відповіді (від AA до CRC) або кидає RuntimeError."""
+    os.write(fd, frame(cmd))
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            buf += os.read(fd, 4096)
+            i = buf.find(bytes([SOF]))
+            if i >= 0 and len(buf) >= i + 3:
+                n = struct.unpack(">H", buf[i + 1:i + 3])[0]
+                if len(buf) >= i + 5 + n:
+                    f = buf[i:i + 3 + n]
+                    (crc,) = struct.unpack("<H", buf[i + 3 + n:i + 5 + n])
+                    if crc != crc16(f):
+                        raise RuntimeError(f"CRC не збігається: {buf.hex(' ')}")
+                    return f[3:]
+    raise RuntimeError(f"немає відповіді на {cmd} (отримано: {buf.hex(' ') or 'нічого'})")
+
+
+def status(fd):
+    p = xfer(fd, "C10")
+    if p[:4] != b"\xaaP10" or len(p) != 23:
+        raise RuntimeError(f"неочікувана відповідь: {p.hex(' ')}")
+    d = p[4:]
+    words = struct.unpack(">6H", d[7:19])
+    # слова йдуть від каналу 3 до каналу 1 (перевірено з дисплеєм для заданих температур)
+    set_t = {3: words[0], 2: words[1], 1: words[2]}
+    act_t = {3: words[3], 2: words[4], 1: words[5]}
+    return {"flags": d[:6], "air": d[6], "set": set_t, "act": act_t}
+
+
+def fmt(s):
+    ch = "  ".join(f"к{c}: {s['act'][c]:>3}/{s['set'][c]:<3}°C" for c in (1, 2, 3))
+    return f"{ch}  повітря {s['air']}  [прапорці {s['flags'].hex(' ')}]"
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    fd = open_port()
+    try:
+        if argv[1] == "status":
+            print("фактична/задана; " + fmt(status(fd)))
+        elif argv[1] == "watch":
+            dt = float(argv[2]) if len(argv) > 2 else 1.0
+            while True:
+                print(time.strftime("%H:%M:%S ") + fmt(status(fd)), flush=True)
+                time.sleep(dt)
+        elif argv[1] == "raw" and len(argv) == 3:
+            print(xfer(fd, argv[2]).hex(" "))
+        else:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+    except RuntimeError as e:
+        sys.exit(f"atten: {e}")
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

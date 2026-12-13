@@ -1,0 +1,8 @@
+# Atten MS-900: USB-роз'єм станції — це FT232R (0403:6001) з типовими рядками FTDI.
+# VID/PID у FT232R спільні з будь-яким іншим FTDI-адаптером, тому правило прив'язане
+# до серійника саме вашої станції. Дізнатися його:
+#   udevadm info -q property -n /dev/ttyUSB0 | grep ID_SERIAL_SHORT
+# і підставити замість XXXXXXXX.
+#
+# Доступ — групі uucp (Arch; у Debian/Ubuntu — dialout), постійне ім'я /dev/atten.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", ATTRS{serial}=="XXXXXXXX", GROUP="uucp", MODE="0660", SYMLINK+="atten"
