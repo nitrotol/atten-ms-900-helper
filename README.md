@@ -46,7 +46,8 @@ actual/set; ch1: 144/320°C  ch2:  63/320°C  ch3:  24/220°C  air 50  [flags 00
 
 - Tested on one station, firmware version unknown.
 - Channel 3 is the hot-air gun. The `C10` reply lists channels from 3 down to 1.
-- The flag bytes in the reply are not decoded yet; they are shown as is.
+- The flag bytes are shown as is for now; their meaning is documented in the
+  [protocol description](https://github.com/nitrotol/atten-ms-900-protocol#c10-19-data-bytes).
 
 ## License
 
