@@ -4,6 +4,13 @@ Control the **Atten MS-900** soldering station from Linux through the USB socket
 back panel (an FT232R inside). The vendor's own software runs on Windows only.
 
 The protocol the utility speaks: [atten-ms-900-protocol](https://github.com/nitrotol/atten-ms-900-protocol).
+A graphical program built on the same code:
+[atten-ms-900-gui](https://github.com/nitrotol/atten-ms-900-gui).
+
+The repository has two parts:
+- `atten`, the command-line utility;
+- `atten_ms900.py`, the protocol as a Python module (standard library only), which
+  `atten` and the GUI use.
 
 ## Installation
 
@@ -13,14 +20,18 @@ Only Python 3 with its standard library is needed.
    ```bash
    udevadm info -q property -n /dev/ttyUSB0 | grep ID_SERIAL_SHORT
    ```
-2. Install the rule and the utility:
+2. Install the rule:
    ```bash
    sudo install -m644 udev/70-atten-ms900.rules /etc/udev/rules.d/
-   sudo install -m755 atten /usr/local/bin/
    sudo udevadm control --reload && sudo udevadm trigger
    ```
 3. Your user must be in the `uucp` group (Arch) or `dialout` (Debian/Ubuntu); set
    `GROUP=` in the rule to match.
+4. Install the utility and the module, for example with pipx:
+   ```bash
+   pipx install git+https://github.com/nitrotol/atten-ms-900-helper
+   ```
+   or run `./atten` straight from the checkout: it finds `atten_ms900.py` next to it.
 
 Without the rule you can name the port directly: `ATTEN_DEV=/dev/ttyUSB0 atten status`.
 
@@ -73,7 +84,27 @@ Notes:
 - For a few seconds after power-on the station reports placeholder values; `status`
   marks them as not settled.
 - There is no command to read the sleep timer or the calibration offset back, so `atten`
-  does not offer calibration.
+  does not offer calibration (the GUI does, with a warning).
+- Every exchange holds an advisory lock (`flock`) on the port, so `atten` can be used
+  while the GUI is running, or two `atten` at once.
+
+## The module
+
+```python
+from atten_ms900 import Station, StationError
+
+with Station() as st:            # $ATTEN_DEV or /dev/atten
+    s = st.status()              # the decoded C10 reply, as atten status --json shows it
+    st.set_temp(1, 320, s["unit"])
+    st.off(0)                    # 0 = all channels
+```
+
+`Station` has `status`, `on`, `off`, `set_temp`, `set_air`, `pen`, `set_sleep`, `lock`,
+`beep`, `set_unit`, `calibrate`, `factory_reset`, and the low-level `command` (checked
+reply data) and `xfer` (raw reply payload). Errors raise `StationError`; its subclasses
+are `Refused` (the station said no, `.code` is its error code) and `PortError` (the port
+cannot be opened or went away; the next call opens it again). Bad arguments raise
+`ValueError` before anything is sent.
 
 ## Status
 
