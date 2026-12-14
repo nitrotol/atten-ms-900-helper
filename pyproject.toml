@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atten-ms900"
+version = "0.2.0"
+description = "Control the Atten MS-900 soldering station over USB: the atten utility and the atten_ms900 module"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+
+[project.urls]
+Homepage = "https://github.com/nitrotol/atten-ms-900-helper"
+Protocol = "https://github.com/nitrotol/atten-ms-900-protocol"
+
+[tool.setuptools]
+py-modules = ["atten_ms900"]
+script-files = ["atten"]
